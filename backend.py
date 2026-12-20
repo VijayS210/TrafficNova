@@ -3,6 +3,7 @@ import math
 import sqlite3
 import random
 from datetime import datetime
+from functools import lru_cache
 import requests
 import joblib
 import holidays
@@ -275,15 +276,18 @@ CITY_DATA = {
 CITIES_LIST = list(CITY_DATA.keys())
 
 # =========================================================
-# HOLIDAY DETECTION USING PYTHON `holidays` LIBRARY
+# CACHED HOLIDAY DETECTION USING PYTHON `holidays` LIBRARY
 # =========================================================
+@lru_cache(maxsize=32)
+def get_holiday_calendar(state_code, year):
+    try:
+        return holidays.India(subdiv=state_code, years=year)
+    except Exception:
+        return holidays.India(years=year)
+
 def check_indian_holiday(dt, city):
     state_code = CITY_DATA.get(city, {}).get("state", "KA")
-    try:
-        in_holidays = holidays.India(subdiv=state_code, years=dt.year)
-    except Exception:
-        in_holidays = holidays.India(years=dt.year)
-
+    in_holidays = get_holiday_calendar(state_code, dt.year)
     target_date = dt.date()
     if target_date in in_holidays:
         return True, str(in_holidays.get(target_date))
@@ -307,13 +311,12 @@ except Exception:
     DEMO_MODE = True
 
 # =========================================================
-# DATABASE SETUP (with auto-fix & demo account seeding)
+# DATABASE SETUP (with auto-fix for old users table)
 # =========================================================
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
 
-    # Auto-fix old users table missing 'name' or 'password_hash'
     cur.execute("PRAGMA table_info(users)")
     cols = [row[1] for row in cur.fetchall()]
     if cols and ("name" not in cols or "password_hash" not in cols):
@@ -344,22 +347,13 @@ def init_db():
             iso_timestamp TEXT
         )
     """)
-
-    # Auto-seed demo account so "Fill Demo" always works
-    cur.execute("SELECT id FROM users WHERE email = ?", ("demo@smarttraffic.in",))
-    if not cur.fetchone():
-        cur.execute(
-            "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
-            ("Demo User", "demo@smarttraffic.in", generate_password_hash("demo123")),
-        )
-
     conn.commit()
     conn.close()
 
 init_db()
 
 # =========================================================
-# HELPERS: GEOCODING, ROUTING & PREDICTION
+# HELPERS: CACHED GEOCODING, ROUTING & PREDICTION
 # =========================================================
 def haversine_km(lat1, lon1, lat2, lon2):
     R = 6371.0
@@ -370,6 +364,22 @@ def haversine_km(lat1, lon1, lat2, lon2):
          math.sin(dlon / 2) ** 2)
     return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
+@lru_cache(maxsize=128)
+def geocode_nominatim(query, city):
+    try:
+        resp = requests.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": f"{query}, {city}, India", "format": "json", "limit": 1},
+            headers={"User-Agent": "TrafficNovaApp/1.0"},
+            timeout=3,
+        )
+        if resp.status_code == 200 and resp.json():
+            hit = resp.json()[0]
+            return float(hit["lat"]), float(hit["lon"])
+    except Exception:
+        pass
+    return None
+
 def resolve_coords(city, loc_name, custom_text=""):
     city_info = CITY_DATA.get(city, CITY_DATA["Bengaluru"])
     if loc_name != "CUSTOM" and loc_name in city_info["locations"]:
@@ -377,18 +387,9 @@ def resolve_coords(city, loc_name, custom_text=""):
         return {"name": loc_name, "lat": lat, "lon": lon}
 
     query = custom_text.strip() or loc_name
-    try:
-        resp = requests.get(
-            "https://nominatim.openstreetmap.org/search",
-            params={"q": f"{query}, {city}, India", "format": "json", "limit": 1},
-            headers={"User-Agent": "TrafficNovaApp/1.0"},
-            timeout=4,
-        )
-        if resp.status_code == 200 and resp.json():
-            hit = resp.json()[0]
-            return {"name": query, "lat": float(hit["lat"]), "lon": float(hit["lon"])}
-    except Exception:
-        pass
+    hit = geocode_nominatim(query, city)
+    if hit:
+        return {"name": query, "lat": hit[0], "lon": hit[1]}
 
     clat, clon = city_info["center"]
     return {
@@ -403,39 +404,48 @@ def interpolate_coords(p1, p2, steps=12):
         for i in range(steps + 1)
     ]
 
-def fetch_osrm_route(points, is_alt=False):
-    coord_str = ";".join([f"{lon},{lat}" for lat, lon in points])
+@lru_cache(maxsize=256)
+def fetch_osrm_routes_cached(coord_str):
     url = f"https://router.project-osrm.org/route/v1/driving/{coord_str}"
     try:
         resp = requests.get(
             url,
             params={"overview": "full", "geometries": "geojson", "alternatives": "true"},
-            timeout=5,
+            timeout=3,
         )
         if resp.status_code == 200:
-            data = resp.json()
-            routes = data.get("routes", [])
-            if routes:
-                idx = 1 if (is_alt and len(routes) > 1) else 0
-                r = routes[idx]
-                coords = [[c[1], c[0]] for c in r["geometry"]["coordinates"]]
-                dist_km = round(r["distance"] / 1000.0, 2)
-                dur_min = max(4, round(r["duration"] / 60.0))
-                return {"coords": coords, "distance_km": dist_km, "duration_min": dur_min}
+            routes = resp.json().get("routes", [])
+            parsed = []
+            for r in routes[:2]:
+                parsed.append({
+                    "coords": [[c[1], c[0]] for c in r["geometry"]["coordinates"]],
+                    "distance_km": round(r["distance"] / 1000.0, 2),
+                    "duration_min": max(4, round(r["duration"] / 60.0)),
+                })
+            if parsed:
+                return tuple(parsed)
     except Exception:
         pass
+    return ()
+
+def get_routes(points, need_alt=False):
+    coord_str = ";".join([f"{round(lon, 4)},{round(lat, 4)}" for lat, lon in points])
+    cached = fetch_osrm_routes_cached(coord_str)
+    if cached:
+        primary = cached[0]
+        alt = cached[1] if (need_alt and len(cached) > 1) else None
+        return primary, alt
 
     coords = []
     total_dist = 0.0
     for i in range(len(points) - 1):
         seg = interpolate_coords(points[i], points[i + 1], steps=8)
-        if is_alt:
-            seg = [[p[0] + 0.008 * math.sin(j * 0.4), p[1] + 0.008 * math.cos(j * 0.4)] for j, p in enumerate(seg)]
         coords.extend(seg[:-1] if i < len(points) - 2 else seg)
         total_dist += haversine_km(points[i][0], points[i][1], points[i + 1][0], points[i + 1][1])
-    total_dist = round(total_dist * (1.22 if is_alt else 1.15), 2)
+    total_dist = round(total_dist * 1.15, 2)
     dur_min = max(6, round(total_dist * 3.1))
-    return {"coords": coords, "distance_km": total_dist, "duration_min": dur_min}
+    primary = {"coords": coords, "distance_km": total_dist, "duration_min": dur_min}
+    return primary, None
 
 def predict_congestion(hour, weather, is_non_working_day):
     if not is_non_working_day and (8 <= hour <= 11 or 17 <= hour <= 21):
@@ -593,8 +603,7 @@ def api_predict():
     waypoints.extend([(s["lat"], s["lon"]) for s in stops])
     waypoints.append((dest_info["lat"], dest_info["lon"]))
 
-    primary_route = fetch_osrm_route(waypoints, is_alt=False)
-    alt_route = fetch_osrm_route(waypoints, is_alt=True) if road_level >= 1 else None
+    primary_route, alt_route = get_routes(waypoints, need_alt=(road_level >= 1))
 
     city_locs = list(CITY_DATA[city]["locations"].items())
     city_network = []
