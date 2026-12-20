@@ -307,7 +307,7 @@ except Exception:
     DEMO_MODE = True
 
 # =========================================================
-# DATABASE SETUP (with auto-fix for old users table)
+# DATABASE SETUP (with auto-fix & demo account seeding)
 # =========================================================
 def init_db():
     conn = sqlite3.connect(DB_PATH)
@@ -344,6 +344,15 @@ def init_db():
             iso_timestamp TEXT
         )
     """)
+
+    # Auto-seed demo account so "Fill Demo" always works
+    cur.execute("SELECT id FROM users WHERE email = ?", ("demo@smarttraffic.in",))
+    if not cur.fetchone():
+        cur.execute(
+            "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
+            ("Demo User", "demo@smarttraffic.in", generate_password_hash("demo123")),
+        )
+
     conn.commit()
     conn.close()
 
