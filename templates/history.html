@@ -7,7 +7,6 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
 </head>
 <body>
-  <!-- Top Navigation Bar -->
   <header class="topbar">
     <div class="topbar-brand">
       <a href="/" class="nova-logo">
@@ -47,7 +46,6 @@
     </div>
   </header>
 
-  <!-- Account Info Modal -->
   <div class="modal-backdrop" id="accountModal" onclick="closeModal('accountModal')">
     <div class="modal-card" onclick="event.stopPropagation()">
       <div class="modal-header">
@@ -67,7 +65,7 @@
     <div class="page-title-bar">
       <div>
         <h2 style="font-size:1.35rem; margin-bottom:4px;">Route Search History</h2>
-        <p style="font-size:0.86rem; color:var(--text-secondary);">Filter past Traffic Nova route forecasts by time range or traffic severity</p>
+        <p style="font-size:0.86rem; color:var(--text-secondary);">Filter past Traffic Nova route forecasts by time range, traffic severity, or metro city</p>
       </div>
       <div style="display:flex; gap:10px;">
         <a href="/" class="btn-back">← Back to Map</a>
@@ -75,7 +73,6 @@
       </div>
     </div>
 
-    <!-- Filter Controls -->
     <div class="filter-bar">
       <div class="filter-group">
         <label for="timeFilter">Searched Time Window</label>
@@ -102,13 +99,10 @@
       <div class="filter-group">
         <label for="cityFilter">Metro City</label>
         <select id="cityFilter" onchange="applyFilters()">
-          <option value="ALL">All Cities</option>
-          <option value="Bengaluru">Bengaluru</option>
-          <option value="Hyderabad">Hyderabad</option>
-          <option value="Mumbai">Mumbai</option>
-          <option value="Chennai">Chennai</option>
-          <option value="Delhi">Delhi</option>
-          <option value="Kolkata">Kolkata</option>
+          <option value="ALL">All Cities (12 Metros)</option>
+          {% for c in cities %}
+            <option value="{{ c }}">{{ c }}</option>
+          {% endfor %}
         </select>
       </div>
 
@@ -117,7 +111,6 @@
       </div>
     </div>
 
-    <!-- Full History Table -->
     <div class="full-history-card">
       <div class="card-header">
         <h3 id="resultsCount">Loading records...</h3>
@@ -148,9 +141,6 @@
   <script>
     let allRecords = [];
 
-    /* =========================================================
-       THEME SYNC (DARK DEFAULT <-> WARM IVORY CHAMPAGNE LIGHT)
-       ========================================================= */
     function applySavedTheme() {
       const saved = localStorage.getItem("trafficNovaTheme") || "dark";
       const isLight = saved === "light";
@@ -217,12 +207,9 @@
       const filtered = allRecords.filter(r => {
         if (trafficVal !== "ALL" && r.traffic_status !== trafficVal) return false;
         if (cityVal !== "ALL" && (r.city_name || "Bengaluru") !== cityVal) return false;
-
         if (timeVal !== "ALL" && r.iso_timestamp) {
           const recTime = new Date(r.iso_timestamp).getTime();
-          if (!isNaN(recTime) && (nowMs - recTime) > windowMsMap[timeVal]) {
-            return false;
-          }
+          if (!isNaN(recTime) && (nowMs - recTime) > windowMsMap[timeVal]) return false;
         }
         return true;
       });
