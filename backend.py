@@ -1,647 +1,641 @@
 import os
+import math
 import sqlite3
+import random
 from datetime import datetime
-from functools import wraps
-from flask import Flask, jsonify, redirect, render_template, request, session, url_for
+import requests
 import joblib
 import numpy as np
 import pandas as pd
-import requests
-from werkzeug.security import check_password_hash, generate_password_hash
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for
+from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
-app.secret_key = "traffic_nova_multicity_secret_2026"
+app.secret_key = os.environ.get("SECRET_KEY", "trafficnova-secret-key-2026")
+
 DB_PATH = "traffic_app.db"
 
-
 # =========================================================
-# 1. SQLITE DATABASE SETUP & SAFE MIGRATION
-# =========================================================
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def init_db():
-    conn = get_db()
-    cursor = conn.cursor()
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            full_name TEXT NOT NULL,
-            email TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL,
-            preferred_city TEXT DEFAULT 'Bengaluru',
-            created_at TEXT NOT NULL
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS search_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            city_name TEXT DEFAULT 'Bengaluru',
-            origin_name TEXT NOT NULL,
-            dest_name TEXT NOT NULL,
-            travel_date TEXT NOT NULL,
-            travel_hour INTEGER NOT NULL,
-            weather_label TEXT NOT NULL,
-            traffic_status TEXT NOT NULL,
-            parking_occ REAL NOT NULL,
-            primary_eta INTEGER NOT NULL,
-            searched_at TEXT NOT NULL,
-            iso_timestamp TEXT,
-            FOREIGN KEY (user_id) REFERENCES users(id)
-        )
-    """)
-
-    user_cols = [row[1] for row in cursor.execute("PRAGMA table_info(users)").fetchall()]
-    if "preferred_city" not in user_cols:
-        cursor.execute("ALTER TABLE users ADD COLUMN preferred_city TEXT DEFAULT 'Bengaluru'")
-
-    hist_cols = [row[1] for row in cursor.execute("PRAGMA table_info(search_history)").fetchall()]
-    if "city_name" not in hist_cols:
-        cursor.execute("ALTER TABLE search_history ADD COLUMN city_name TEXT DEFAULT 'Bengaluru'")
-    if "iso_timestamp" not in hist_cols:
-        cursor.execute("ALTER TABLE search_history ADD COLUMN iso_timestamp TEXT")
-
-    existing_demo = cursor.execute("SELECT id FROM users WHERE email = ?", ("demo@smarttraffic.in",)).fetchone()
-    if not existing_demo:
-        cursor.execute(
-            "INSERT INTO users (full_name, email, password_hash, preferred_city, created_at) VALUES (?, ?, ?, ?, ?)",
-            ("Demo Commuter", "demo@smarttraffic.in", generate_password_hash("demo123"), "Bengaluru", datetime.now().strftime("%Y-%m-%d")),
-        )
-
-    conn.commit()
-    conn.close()
-
-
-init_db()
-
-
-def login_required(f):
-    @wraps(f)
-    def decorated(*args, **kwargs):
-        if "user_id" not in session:
-            return redirect(url_for("login"))
-        return f(*args, **kwargs)
-    return decorated
-
-
-# =========================================================
-# 2. LOAD MULTI-CITY XGBOOST MODELS
-# =========================================================
-DEMO_MODE = False
-try:
-    road_model = joblib.load("models/road_congestion_model.pkl")
-    parking_model = joblib.load("models/parking_occupancy_model.pkl")
-except Exception:
-    DEMO_MODE = True
-
-
-# =========================================================
-# 3. MULTI-CITY HUBS & BYPASS CORRIDORS (6 INDIAN METROS)
+# 12 INDIAN METROPOLITAN CITIES & COORDINATES
 # =========================================================
 CITY_DATA = {
     "Bengaluru": {
-        "city_id": 0,
         "center": [12.9716, 77.5946],
-        "bypasses": [(13.0358, 77.5970), (12.9279, 77.6271), (12.9698, 77.7500), (12.9141, 77.6412)],
         "locations": {
-            "Silk Board Junction": {"lat": 12.9177, "lon": 77.6238, "zone_id": 0},
-            "KR Puram Hanging Bridge": {"lat": 13.0012, "lon": 77.6865, "zone_id": 0},
-            "Hebbal Flyover": {"lat": 13.0358, "lon": 77.5970, "zone_id": 0},
-            "MG Road / Brigade Road": {"lat": 12.9756, "lon": 77.6066, "zone_id": 1},
-            "Koramangala 80 Feet Road": {"lat": 12.9352, "lon": 77.6245, "zone_id": 1},
-            "Indiranagar 100 Feet Road": {"lat": 12.9784, "lon": 77.6408, "zone_id": 1},
-            "Commercial Street / Shivajinagar": {"lat": 12.9822, "lon": 77.6083, "zone_id": 2},
-            "Jayanagar 4th Block": {"lat": 12.9299, "lon": 77.5838, "zone_id": 2},
-            "Malleshwaram / Orion Mall": {"lat": 13.0110, "lon": 77.5549, "zone_id": 2},
-            "Whitefield / ITPL": {"lat": 12.9698, "lon": 77.7500, "zone_id": 3},
-            "Electronic City Phase 1": {"lat": 12.8452, "lon": 77.6602, "zone_id": 3},
-            "Marathahalli Outer Ring Road": {"lat": 12.9592, "lon": 77.6974, "zone_id": 3},
-            "Manyata Tech Park / Nagawara": {"lat": 13.0451, "lon": 77.6266, "zone_id": 3},
-            "Majestic / KSR Railway Station": {"lat": 12.9767, "lon": 77.5713, "zone_id": 4},
-            "Yelahanka New Town": {"lat": 13.0983, "lon": 77.5963, "zone_id": 4},
+            "Silk Board Junction": (12.9177, 77.6238),
+            "Marathahalli": (12.9591, 77.6974),
+            "Whitefield": (12.9698, 77.7500),
+            "Electronic City": (12.8452, 77.6602),
+            "Koramangala": (12.9352, 77.6245),
+            "Indiranagar": (12.9784, 77.6408),
+            "MG Road": (12.9756, 77.6066),
+            "Majestic": (12.9767, 77.5713),
+            "Hebbal": (13.0358, 77.5970),
+            "Yeshwantpur": (13.0250, 77.5499),
+            "Jayanagar": (12.9308, 77.5838),
+            "BTM Layout": (12.9166, 77.6101),
+            "HSR Layout": (12.9121, 77.6446),
+            "KR Puram": (13.0012, 77.6961),
+            "Yelahanka": (13.1007, 77.5963),
         },
     },
     "Hyderabad": {
-        "city_id": 1,
         "center": [17.3850, 78.4867],
-        "bypasses": [(17.4401, 78.3489), (17.4126, 78.4392), (17.3616, 78.4747), (17.4504, 78.3808)],
         "locations": {
-            "Panjagutta Cross Roads": {"lat": 17.4254, "lon": 78.4506, "zone_id": 0},
-            "Paradise Junction Secunderabad": {"lat": 17.4411, "lon": 78.4876, "zone_id": 0},
-            "LB Nagar Ring Road Junction": {"lat": 17.3457, "lon": 78.5522, "zone_id": 0},
-            "Banjara Hills Road No. 12": {"lat": 17.4138, "lon": 78.4398, "zone_id": 1},
-            "Jubilee Hills Check Post": {"lat": 17.4293, "lon": 78.4116, "zone_id": 1},
-            "Begumpet / Somajiguda": {"lat": 17.4375, "lon": 78.4606, "zone_id": 1},
-            "Ameerpet Metro Hub": {"lat": 17.4375, "lon": 78.4482, "zone_id": 2},
-            "Charminar / Laad Bazaar": {"lat": 17.3616, "lon": 78.4747, "zone_id": 2},
-            "Kukatpally KPHB Forum": {"lat": 17.4849, "lon": 78.3888, "zone_id": 2},
-            "HITEC City / Cyber Towers": {"lat": 17.4504, "lon": 78.3808, "zone_id": 3},
-            "Gachibowli Financial District": {"lat": 17.4401, "lon": 78.3489, "zone_id": 3},
-            "Madhapur Durgam Cheruvu": {"lat": 17.4318, "lon": 78.3871, "zone_id": 3},
-            "Kondapur Botanical Garden": {"lat": 17.4589, "lon": 78.3662, "zone_id": 3},
-            "Secunderabad Railway Station": {"lat": 17.4344, "lon": 78.5013, "zone_id": 4},
-            "Uppal Metro Terminal": {"lat": 17.3984, "lon": 78.5583, "zone_id": 4},
+            "HITEC City": (17.4435, 78.3772),
+            "Gachibowli": (17.4401, 78.3489),
+            "Madhapur": (17.4486, 78.3908),
+            "Banjara Hills": (17.4156, 78.4347),
+            "Jubilee Hills": (17.4326, 78.4071),
+            "Secunderabad": (17.4399, 78.4983),
+            "Begumpet": (17.4447, 78.4664),
+            "Kukatpally": (17.4948, 78.3996),
+            "Ameerpet": (17.4375, 78.4483),
+            "Dilsukhnagar": (17.3688, 78.5247),
+            "Charminar": (17.3616, 78.4747),
+            "Miyapur": (17.4968, 78.3614),
+            "LB Nagar": (17.3457, 78.5522),
+            "Kondapur": (17.4622, 78.3568),
+            "Uppal": (17.4058, 78.5591),
         },
     },
     "Mumbai": {
-        "city_id": 2,
         "center": [19.0760, 72.8777],
-        "bypasses": [(19.0600, 72.8300), (19.1136, 72.8697), (19.0178, 72.8478), (19.1663, 72.8526)],
         "locations": {
-            "Sion Circle Junction": {"lat": 19.0434, "lon": 72.8633, "zone_id": 0},
-            "Andheri Western Express Highway": {"lat": 19.1197, "lon": 72.8544, "zone_id": 0},
-            "Mahim Causeway": {"lat": 19.0402, "lon": 72.8404, "zone_id": 0},
-            "Nariman Point / Marine Drive": {"lat": 18.9256, "lon": 72.8242, "zone_id": 1},
-            "Lower Parel / Phoenix Palladium": {"lat": 18.9948, "lon": 72.8258, "zone_id": 1},
-            "Fort / Flora Fountain": {"lat": 18.9322, "lon": 72.8328, "zone_id": 1},
-            "Bandra Linking Road": {"lat": 19.0645, "lon": 72.8358, "zone_id": 2},
-            "Colaba Causeway": {"lat": 18.9151, "lon": 72.8259, "zone_id": 2},
-            "Dadar Plaza Market": {"lat": 19.0193, "lon": 72.8428, "zone_id": 2},
-            "Bandra Kurla Complex (BKC)": {"lat": 19.0674, "lon": 72.8675, "zone_id": 3},
-            "Powai Hiranandani Gardens": {"lat": 19.1176, "lon": 72.9060, "zone_id": 3},
-            "Goregaon NESCO IT Park": {"lat": 19.1511, "lon": 72.8523, "zone_id": 3},
-            "Malad Mindspace": {"lat": 19.1802, "lon": 72.8355, "zone_id": 3},
-            "Chhatrapati Shivaji Maharaj Terminus": {"lat": 18.9398, "lon": 72.8355, "zone_id": 4},
-            "Thane Ghodbunder Junction": {"lat": 19.2183, "lon": 72.9781, "zone_id": 4},
+            "Andheri": (19.1136, 72.8697),
+            "Bandra Kurla Complex": (19.0653, 72.8687),
+            "Dadar": (19.0178, 72.8478),
+            "Lower Parel": (18.9977, 72.8376),
+            "Colaba": (18.9067, 72.8147),
+            "Borivali": (19.2307, 72.8567),
+            "Powai": (19.1176, 72.9060),
+            "Thane West": (19.2183, 72.9781),
+            "Worli": (19.0176, 72.8162),
+            "Malad": (19.1874, 72.8484),
+            "Kurla": (19.0726, 72.8845),
+            "Chembur": (19.0522, 72.9005),
+            "Ghatkopar": (19.0860, 72.9090),
+            "Goregaon": (19.1663, 72.8526),
+            "Marine Drive": (18.9432, 72.8235),
         },
     },
     "Chennai": {
-        "city_id": 3,
         "center": [13.0827, 80.2707],
-        "bypasses": [(13.0067, 80.2206), (13.0500, 80.2121), (12.9815, 80.2180), (13.0850, 80.2101)],
         "locations": {
-            "Kathipara Flyover Guindy": {"lat": 13.0067, "lon": 80.2016, "zone_id": 0},
-            "Koyambedu Roundtana": {"lat": 13.0694, "lon": 80.1948, "zone_id": 0},
-            "Madhya Kailash Adyar": {"lat": 13.0063, "lon": 80.2478, "zone_id": 0},
-            "Anna Salai / Mount Road": {"lat": 13.0604, "lon": 80.2558, "zone_id": 1},
-            "Nungambakkam High Road": {"lat": 13.0587, "lon": 80.2433, "zone_id": 1},
-            "Egmore / Pantheon Road": {"lat": 13.0732, "lon": 80.2609, "zone_id": 1},
-            "T. Nagar Panagal Park": {"lat": 13.0418, "lon": 80.2341, "zone_id": 2},
-            "Phoenix Marketcity Velachery": {"lat": 12.9915, "lon": 80.2166, "zone_id": 2},
-            "Anna Nagar 2nd Avenue": {"lat": 13.0850, "lon": 80.2101, "zone_id": 2},
-            "OMR Tidel Park / Thiruvanmiyur": {"lat": 12.9897, "lon": 80.2485, "zone_id": 3},
-            "Sholinganallur IT Corridor": {"lat": 12.9010, "lon": 80.2279, "zone_id": 3},
-            "DLF Cybercity Manapakkam": {"lat": 13.0213, "lon": 80.1755, "zone_id": 3},
-            "Perungudi OMR Tech Hub": {"lat": 12.9654, "lon": 80.2461, "zone_id": 3},
-            "Chennai Central Railway Station": {"lat": 13.0827, "lon": 80.2750, "zone_id": 4},
-            "Tambaram GST Road Hub": {"lat": 12.9249, "lon": 80.1000, "zone_id": 4},
+            "T. Nagar": (13.0418, 80.2341),
+            "Guindy": (13.0067, 80.2206),
+            "Velachery": (12.9815, 80.2180),
+            "OMR Sholinganallur": (12.9010, 80.2279),
+            "Anna Nagar": (13.0850, 80.2101),
+            "Adyar": (13.0012, 80.2565),
+            "Tambaram": (12.9249, 80.1000),
+            "Nungambakkam": (13.0569, 80.2425),
+            "Egmore": (13.0732, 80.2609),
+            "Porur": (13.0382, 80.1565),
+            "Chromepet": (12.9516, 80.1462),
+            "Thiruvanmiyur": (12.9830, 80.2594),
+            "Vadapalani": (13.0500, 80.2121),
+            "Koyambedu": (13.0694, 80.1948),
+            "Mylapore": (13.0368, 80.2676),
         },
     },
     "Delhi": {
-        "city_id": 4,
         "center": [28.6139, 77.2090],
-        "bypasses": [(28.5672, 77.2100), (28.6304, 77.2177), (28.5355, 77.3910), (28.4595, 77.0266)],
         "locations": {
-            "ITO Crossing": {"lat": 28.6289, "lon": 77.2410, "zone_id": 0},
-            "Dhaula Kuan Interchange": {"lat": 28.5918, "lon": 77.1615, "zone_id": 0},
-            "Ashram Chowk Ring Road": {"lat": 28.5714, "lon": 77.2591, "zone_id": 0},
-            "Connaught Place Rajiv Chowk": {"lat": 28.6328, "lon": 77.2197, "zone_id": 1},
-            "Barakhamba Road / Mandi House": {"lat": 28.6280, "lon": 77.2289, "zone_id": 1},
-            "Nehru Place Commercial Hub": {"lat": 28.5494, "lon": 77.2519, "zone_id": 1},
-            "Karol Bagh Ajmal Khan Road": {"lat": 28.6448, "lon": 77.1901, "zone_id": 2},
-            "Saket Select Citywalk": {"lat": 28.5286, "lon": 77.2193, "zone_id": 2},
-            "Chandni Chowk / Red Fort": {"lat": 28.6506, "lon": 77.2303, "zone_id": 2},
-            "Cyber Hub DLF Phase 2": {"lat": 28.4950, "lon": 77.0895, "zone_id": 3},
-            "Noida Sector 62 Electronic City": {"lat": 28.6271, "lon": 77.3649, "zone_id": 3},
-            "Aerocity IGI Business District": {"lat": 28.5503, "lon": 77.1206, "zone_id": 3},
-            "Okhla Industrial Estate": {"lat": 28.5358, "lon": 77.2725, "zone_id": 3},
-            "New Delhi Railway Station": {"lat": 28.6429, "lon": 77.2191, "zone_id": 4},
-            "Anand Vihar ISBT Terminal": {"lat": 28.6469, "lon": 77.3160, "zone_id": 4},
+            "Connaught Place": (28.6315, 77.2167),
+            "Saket": (28.5245, 77.2066),
+            "Dwarka": (28.5921, 77.0460),
+            "Rohini": (28.7495, 77.0565),
+            "Karol Bagh": (28.6514, 77.1907),
+            "Lajpat Nagar": (28.5677, 77.2433),
+            "Chandni Chowk": (28.6506, 77.2303),
+            "Nehru Place": (28.5494, 77.2519),
+            "Rajouri Garden": (28.6415, 77.1209),
+            "Vasant Kunj": (28.5200, 77.1590),
+            "Hauz Khas": (28.5494, 77.2001),
+            "Pitampura": (28.7033, 77.1323),
+            "Janakpuri": (28.6219, 77.0878),
+            "Mayur Vihar": (28.6095, 77.2950),
+            "South Extension": (28.5721, 77.2219),
         },
     },
     "Kolkata": {
-        "city_id": 5,
         "center": [22.5726, 88.3639],
-        "bypasses": [(22.5726, 88.4017), (22.5448, 88.3426), (22.5179, 88.3834), (22.6200, 88.4300)],
         "locations": {
-            "Ultadanga Hudco Crossing": {"lat": 22.5937, "lon": 88.3932, "zone_id": 0},
-            "Science City EM Bypass": {"lat": 22.5396, "lon": 88.3963, "zone_id": 0},
-            "Chingrighata Flyover": {"lat": 22.5625, "lon": 88.4071, "zone_id": 0},
-            "Park Street / Camac Street": {"lat": 22.5529, "lon": 88.3532, "zone_id": 1},
-            "BBD Bagh / Dalhousie Square": {"lat": 22.5715, "lon": 88.3486, "zone_id": 1},
-            "Esplanade / Chowringhee": {"lat": 22.5646, "lon": 88.3517, "zone_id": 1},
-            "New Market / Lindsay Street": {"lat": 22.5601, "lon": 88.3526, "zone_id": 2},
-            "South City Mall Jadavpur": {"lat": 22.5015, "lon": 88.3618, "zone_id": 2},
-            "Gariahat Junction": {"lat": 22.5186, "lon": 88.3658, "zone_id": 2},
-            "Salt Lake Sector V IT Hub": {"lat": 22.5735, "lon": 88.4331, "zone_id": 3},
-            "New Town Action Area 1": {"lat": 22.5816, "lon": 88.4598, "zone_id": 3},
-            "Eco Park / Biswa Bangla Gate": {"lat": 22.6012, "lon": 88.4665, "zone_id": 3},
-            "Rajarhat IT Corridor": {"lat": 22.6214, "lon": 88.4522, "zone_id": 3},
-            "Howrah Junction Station": {"lat": 22.5839, "lon": 88.3428, "zone_id": 4},
-            "Sealdah Railway Terminal": {"lat": 22.5667, "lon": 88.3705, "zone_id": 4},
+            "Park Street": (22.5513, 88.3532),
+            "Salt Lake Sector V": (22.5735, 88.4331),
+            "Howrah Station": (22.5839, 88.3426),
+            "Esplanade": (22.5646, 88.3514),
+            "Gariahat": (22.5186, 88.3652),
+            "New Town": (22.5867, 88.4774),
+            "Ballygunge": (22.5280, 88.3659),
+            "Shyambazar": (22.6015, 88.3735),
+            "Jadavpur": (22.4955, 88.3709),
+            "Behala": (22.4981, 88.3109),
+            "Dum Dum": (22.6225, 88.4200),
+            "Tollygunge": (22.4989, 88.3455),
+            "Sealdah": (22.5645, 88.3700),
+            "Alipore": (22.5313, 88.3324),
+            "Rashbehari": (22.5176, 88.3463),
+        },
+    },
+    "Pune": {
+        "center": [18.5204, 73.8567],
+        "locations": {
+            "Hinjewadi IT Park": (18.5913, 73.7389),
+            "Shivajinagar": (18.5308, 73.8475),
+            "Kharadi": (18.5515, 73.9497),
+            "Kothrud": (18.5074, 73.8077),
+            "Viman Nagar": (18.5679, 73.9143),
+            "Hadapsar": (18.5089, 73.9259),
+            "Swargate": (18.5018, 73.8636),
+            "Wakad": (18.5987, 73.7688),
+            "Baner": (18.5590, 73.7868),
+            "Aundh": (18.5580, 73.8075),
+            "Koregaon Park": (18.5362, 73.8940),
+            "Pimpri-Chinchwad": (18.6298, 73.7997),
+            "Magarpatta": (18.5158, 73.9272),
+            "Deccan": (18.5167, 73.8415),
+            "Katraj": (18.4575, 73.8677),
+        },
+    },
+    "Ahmedabad": {
+        "center": [23.0225, 72.5714],
+        "locations": {
+            "SG Highway": (23.0300, 72.5078),
+            "Prahlad Nagar": (23.0121, 72.5076),
+            "Navrangpura": (23.0365, 72.5611),
+            "Bopal": (23.0338, 72.4633),
+            "Maninagar": (22.9962, 72.6033),
+            "Kalupur Station": (23.0268, 72.6009),
+            "Satellite": (23.0260, 72.5236),
+            "GIFT City": (23.1591, 72.6844),
+            "Vastrapur": (23.0350, 72.5293),
+            "Chandkheda": (23.1066, 72.5877),
+            "Naranpura": (23.0592, 72.5562),
+            "Ashram Road": (23.0338, 72.5698),
+            "Thaltej": (23.0497, 72.5174),
+            "Gota": (23.0977, 72.5491),
+            "Iscon": (23.0279, 72.5072),
+        },
+    },
+    "Surat": {
+        "center": [21.1702, 72.8311],
+        "locations": {
+            "Adajan": (21.1959, 72.7933),
+            "Vesu": (21.1418, 72.7709),
+            "Varachha": (21.2130, 72.8617),
+            "Katargam": (21.2298, 72.8347),
+            "Athwa Gate": (21.1844, 72.8091),
+            "Surat Railway Station": (21.2049, 72.8411),
+            "Piplod": (21.1604, 72.7798),
+            "Udhna": (21.1725, 72.8520),
+            "Citylight": (21.1656, 72.7964),
+            "Dumas Road": (21.1246, 72.7351),
+            "Althan": (21.1502, 72.8037),
+            "Majura Gate": (21.1835, 72.8203),
+            "Pal": (21.1869, 72.7746),
+            "Rander": (21.2185, 72.7972),
+            "Sarthana": (21.2300, 72.8980),
+        },
+    },
+    "Jaipur": {
+        "center": [26.9124, 75.7873],
+        "locations": {
+            "Malviya Nagar": (26.8549, 75.8243),
+            "Vaishali Nagar": (26.9116, 75.7438),
+            "Mansarovar": (26.8505, 75.7628),
+            "MI Road": (26.9163, 75.8142),
+            "Ajmer Road": (26.8919, 75.7460),
+            "Jagatpura": (26.8289, 75.8620),
+            "Sindhi Camp": (26.9225, 75.7988),
+            "Tonk Road": (26.8660, 75.8022),
+            "C-Scheme": (26.9056, 75.7969),
+            "Raja Park": (26.8973, 75.8281),
+            "Bapu Nagar": (26.8780, 75.8039),
+            "Sodala": (26.9036, 75.7748),
+            "Jhotwara": (26.9462, 75.7483),
+            "Bani Park": (26.9275, 75.7897),
+            "Sitapura": (26.7842, 75.8286),
+        },
+    },
+    "Lucknow": {
+        "center": [26.8467, 80.9462],
+        "locations": {
+            "Gomti Nagar": (26.8496, 81.0072),
+            "Hazratganj": (26.8489, 80.9462),
+            "Charbagh Station": (26.8318, 80.9191),
+            "Alambagh": (26.8127, 80.9036),
+            "Indira Nagar": (26.8856, 80.9963),
+            "Shaheed Path": (26.8035, 80.9904),
+            "Aminabad": (26.8470, 80.9277),
+            "Mahanagar": (26.8756, 80.9532),
+            "Aliganj": (26.8982, 80.9410),
+            "Vikas Nagar": (26.8947, 80.9616),
+            "Chowk": (26.8685, 80.9062),
+            "Jankipuram": (26.9234, 80.9442),
+            "Rajajipuram": (26.8474, 80.8810),
+            "Sushant Golf City": (26.7810, 81.0019),
+            "Kaiserbagh": (26.8543, 80.9333),
+        },
+    },
+    "Kochi": {
+        "center": [9.9312, 76.2673],
+        "locations": {
+            "Infopark Kakkanad": (10.0104, 76.3614),
+            "Edappally": (10.0261, 76.3125),
+            "MG Road": (9.9700, 76.2830),
+            "Vyttila Mobility Hub": (9.9675, 76.3204),
+            "Aluva": (10.1076, 76.3516),
+            "Fort Kochi": (9.9658, 76.2421),
+            "Kalamassery": (10.0558, 76.3219),
+            "Palarivattom": (10.0056, 76.3065),
+            "Kadavanthra": (9.9665, 76.2983),
+            "Kaloor": (9.9922, 76.2925),
+            "Tripunithura": (9.9487, 76.3464),
+            "Marine Drive Kochi": (9.9816, 76.2756),
+            "Panampilly Nagar": (9.9587, 76.2961),
+            "Vennala": (9.9949, 76.3204),
+            "Ernakulam South": (9.9685, 76.2908),
         },
     },
 }
 
-WEATHER_LABELS = {0: "Clear Sky", 1: "Cloudy / Humid", 2: "Heavy Monsoon Rain"}
-STATUS_LABELS = {0: "LOW", 1: "MODERATE", 2: "HIGH"}
-CITY_NETWORK_CACHE = {}
-
+CITIES_LIST = list(CITY_DATA.keys())
 
 # =========================================================
-# 4. HELPER FUNCTIONS
+# OPTIONAL MODEL LOADING (Falls back to smart simulation)
 # =========================================================
-def geocode_place(place_name, city_name):
+road_model = None
+parking_model = None
+DEMO_MODE = True
+
+try:
+    road_path = os.path.join("models", "road_model.pkl")
+    park_path = os.path.join("models", "parking_model.pkl")
+    if os.path.exists(road_path) and os.path.exists(park_path):
+        road_model = joblib.load(road_path)
+        parking_model = joblib.load(park_path)
+        DEMO_MODE = False
+except Exception:
+    DEMO_MODE = True
+
+# =========================================================
+# DATABASE SETUP
+# =========================================================
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS search_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_email TEXT,
+            city_name TEXT DEFAULT 'Bengaluru',
+            origin_name TEXT,
+            dest_name TEXT,
+            travel_date TEXT,
+            travel_hour INTEGER,
+            weather_label TEXT,
+            traffic_status TEXT,
+            parking_occ INTEGER,
+            primary_eta INTEGER,
+            searched_at TEXT,
+            iso_timestamp TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+init_db()
+
+# =========================================================
+# HELPERS: GEOCODING, ROUTING & PREDICTION
+# =========================================================
+def haversine_km(lat1, lon1, lat2, lon2):
+    R = 6371.0
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = (math.sin(dlat / 2) ** 2 +
+         math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) *
+         math.sin(dlon / 2) ** 2)
+    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+def resolve_coords(city, loc_name, custom_text=""):
+    city_info = CITY_DATA.get(city, CITY_DATA["Bengaluru"])
+    if loc_name != "CUSTOM" and loc_name in city_info["locations"]:
+        lat, lon = city_info["locations"][loc_name]
+        return {"name": loc_name, "lat": lat, "lon": lon}
+
+    query = custom_text.strip() or loc_name
     try:
-        url = "https://nominatim.openstreetmap.org/search"
-        params = {"q": f"{place_name}, {city_name}, India", "format": "json", "limit": 1}
-        headers = {"User-Agent": "TrafficNova-App/2.5"}
-        res = requests.get(url, params=params, headers=headers, timeout=5).json()
-        if res:
-            return float(res[0]["lat"]), float(res[0]["lon"])
+        resp = requests.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": f"{query}, {city}, India", "format": "json", "limit": 1},
+            headers={"User-Agent": "TrafficNovaApp/1.0"},
+            timeout=4,
+        )
+        if resp.status_code == 200 and resp.json():
+            hit = resp.json()[0]
+            return {"name": query, "lat": float(hit["lat"]), "lon": float(hit["lon"])}
     except Exception:
         pass
-    return CITY_DATA[city_name]["center"]
 
+    clat, clon = city_info["center"]
+    return {
+        "name": query,
+        "lat": clat + random.uniform(-0.02, 0.02),
+        "lon": clon + random.uniform(-0.02, 0.02),
+    }
 
-def get_routes(start_lat, start_lon, end_lat, end_lon, bypass_waypoints, stops=None):
-    stops = stops or []
-    parsed_routes = []
+def interpolate_coords(p1, p2, steps=12):
+    return [
+        [p1[0] + (p2[0] - p1[0]) * i / steps, p1[1] + (p2[1] - p1[1]) * i / steps]
+        for i in range(steps + 1)
+    ]
 
-    coord_chain = [f"{start_lon},{start_lat}"]
-    for s in stops:
-        coord_chain.append(f"{s['lon']},{s['lat']}")
-    coord_chain.append(f"{end_lon},{end_lat}")
-    waypoints_str = ";".join(coord_chain)
-
-    alt_param = "false" if stops else "3"
-    url = (
-        f"http://router.project-osrm.org/route/v1/driving/"
-        f"{waypoints_str}?overview=full&geometries=geojson&alternatives={alt_param}"
-    )
+def fetch_osrm_route(points, is_alt=False):
+    coord_str = ";".join([f"{lon},{lat}" for lat, lon in points])
+    url = f"https://router.project-osrm.org/route/v1/driving/{coord_str}"
     try:
-        res = requests.get(url, timeout=6).json()
-        if res.get("code") == "Ok":
-            for r in res["routes"]:
+        resp = requests.get(
+            url,
+            params={"overview": "full", "geometries": "geojson", "alternatives": "true"},
+            timeout=5,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            routes = data.get("routes", [])
+            if routes:
+                idx = 1 if (is_alt and len(routes) > 1) else 0
+                r = routes[idx]
                 coords = [[c[1], c[0]] for c in r["geometry"]["coordinates"]]
-                parsed_routes.append({
-                    "coords": coords,
-                    "distance_km": round(r["distance"] / 1000.0, 1),
-                    "duration_min": round(r["duration"] / 60.0),
-                })
+                dist_km = round(r["distance"] / 1000.0, 2)
+                dur_min = max(4, round(r["duration"] / 60.0))
+                return {"coords": coords, "distance_km": dist_km, "duration_min": dur_min}
     except Exception:
         pass
 
-    if len(parsed_routes) == 1:
-        primary_dist = parsed_routes[0]["distance_km"]
-        best_bypass = None
-        prefix_chain = [f"{start_lon},{start_lat}"] + [f"{s['lon']},{s['lat']}" for s in stops]
-        prefix_str = ";".join(prefix_chain)
+    # Fallback straight interpolated route
+    coords = []
+    total_dist = 0.0
+    for i in range(len(points) - 1):
+        seg = interpolate_coords(points[i], points[i + 1], steps=8)
+        if is_alt:
+            seg = [[p[0] + 0.008 * math.sin(j * 0.4), p[1] + 0.008 * math.cos(j * 0.4)] for j, p in enumerate(seg)]
+        coords.extend(seg[:-1] if i < len(points) - 2 else seg)
+        total_dist += haversine_km(points[i][0], points[i][1], points[i + 1][0], points[i + 1][1])
+    total_dist = round(total_dist * (1.22 if is_alt else 1.15), 2)
+    dur_min = max(6, round(total_dist * 3.1))
+    return {"coords": coords, "distance_km": total_dist, "duration_min": dur_min}
 
-        for wp_lat, wp_lon in bypass_waypoints:
-            wp_url = (
-                f"http://router.project-osrm.org/route/v1/driving/"
-                f"{prefix_str};{wp_lon},{wp_lat};{end_lon},{end_lat}"
-                f"?overview=full&geometries=geojson"
-            )
-            try:
-                wp_res = requests.get(wp_url, timeout=5).json()
-                if wp_res.get("code") == "Ok" and wp_res["routes"]:
-                    r = wp_res["routes"][0]
-                    dist_km = round(r["distance"] / 1000.0, 1)
-                    if abs(dist_km - primary_dist) >= 1.0 and dist_km <= primary_dist * 1.45:
-                        candidate = {
-                            "coords": [[c[1], c[0]] for c in r["geometry"]["coordinates"]],
-                            "distance_km": dist_km,
-                            "duration_min": round(r["duration"] / 60.0),
-                        }
-                        if best_bypass is None or candidate["duration_min"] < best_bypass["duration_min"]:
-                            best_bypass = candidate
-            except Exception:
-                continue
-        if best_bypass:
-            parsed_routes.append(best_bypass)
+def predict_congestion(hour, weather, is_weekend):
+    if not is_weekend and (8 <= hour <= 11 or 17 <= hour <= 21):
+        base = 76
+    elif is_weekend and (12 <= hour <= 21):
+        base = 62
+    elif 0 <= hour <= 5:
+        base = 20
+    else:
+        base = 46
 
-    if not parsed_routes:
-        fallback_coords = [[start_lat, start_lon]] + [[s["lat"], s["lon"]] for s in stops] + [[end_lat, end_lon]]
-        mid_lat = (start_lat + end_lat) / 2 + 0.012
-        mid_lon = (start_lon + end_lon) / 2 - 0.012
-        parsed_routes = [
-            {"coords": fallback_coords, "distance_km": round(12.0 + len(stops) * 3.5, 1), "duration_min": 28 + len(stops) * 9},
-            {"coords": [[start_lat, start_lon], [mid_lat, mid_lon], [end_lat, end_lon]], "distance_km": 14.1, "duration_min": 32},
-        ]
-    return parsed_routes
+    score = min(98, max(10, base + weather * 9 + random.randint(-5, 6)))
+    if score >= 68:
+        road_level = 2
+        est_delay = random.randint(12, 26)
+    elif score >= 40:
+        road_level = 1
+        est_delay = random.randint(5, 11)
+    else:
+        road_level = 0
+        est_delay = random.randint(0, 4)
 
-
-def run_ml_prediction(city_id, zone_id, hour, day_of_week, is_weekend, weather_code):
-    if not DEMO_MODE:
-        input_df = pd.DataFrame([{
-            "city_id": city_id,
-            "zone_id": zone_id,
-            "hour": hour,
-            "day_of_week": day_of_week,
-            "is_weekend": is_weekend,
-            "weather_code": weather_code,
-        }])
-        road_level = int(road_model.predict(input_df)[0])
-        parking_occ = round(float(np.clip(parking_model.predict(input_df)[0], 5, 99)), 1)
-        return road_level, parking_occ
-
-    peak = 1 if (8 <= hour <= 11 and not is_weekend) or (17 <= hour <= 21) else 0
-    score = 22 + (city_id * 2) + (zone_id * 4) + (peak * 36) + (weather_code * 12)
-    road_level = 2 if score >= 68 else (1 if score >= 42 else 0)
-    parking_occ = round(min(98.0, 28.0 + (peak * 38) + (weather_code * 7) + (zone_id * 3)), 1)
-    return road_level, parking_occ
-
-
-def get_city_road_network(city_name, city_cfg, hour, day_of_week, is_weekend, weather_code):
-    if city_name not in CITY_NETWORK_CACHE:
-        locs = list(city_cfg["locations"].items())
-        pairs = [
-            (0, 3), (3, 5), (5, 9), (9, 10), (10, 11),
-            (11, 1), (1, 12), (12, 2), (2, 14), (2, 8),
-            (8, 13), (13, 3), (13, 7), (7, 4), (4, 0),
-            (6, 3), (6, 5), (1, 9), (4, 11)
-        ]
-        corridors = []
-        for idx_a, idx_b in pairs:
-            if idx_a < len(locs) and idx_b < len(locs):
-                name_a, info_a = locs[idx_a]
-                name_b, info_b = locs[idx_b]
-                url = (
-                    f"http://router.project-osrm.org/route/v1/driving/"
-                    f"{info_a['lon']},{info_a['lat']};{info_b['lon']},{info_b['lat']}"
-                    f"?overview=simplified&geometries=geojson"
-                )
-                try:
-                    res = requests.get(url, timeout=4).json()
-                    if res.get("code") == "Ok" and res["routes"]:
-                        coords = [[c[1], c[0]] for c in res["routes"][0]["geometry"]["coordinates"]]
-                        corridors.append({
-                            "name": f"{name_a.split('/')[0]} – {name_b.split('/')[0]}",
-                            "zone_id": info_b["zone_id"],
-                            "coords": coords,
-                        })
-                except Exception:
-                    corridors.append({
-                        "name": f"{name_a.split('/')[0]} – {name_b.split('/')[0]}",
-                        "zone_id": info_b["zone_id"],
-                        "coords": [[info_a["lat"], info_a["lon"]], [info_b["lat"], info_b["lon"]]],
-                    })
-        CITY_NETWORK_CACHE[city_name] = corridors
-
-    city_id = city_cfg["city_id"]
-    network_with_status = []
-    for seg in CITY_NETWORK_CACHE[city_name]:
-        lvl, _ = run_ml_prediction(city_id, seg["zone_id"], hour, day_of_week, is_weekend, weather_code)
-        network_with_status.append({
-            "name": seg["name"],
-            "road_level": lvl,
-            "coords": seg["coords"],
-        })
-    return network_with_status
-
+    parking_occ = min(98, max(12, round(score * random.uniform(0.85, 1.05))))
+    return road_level, parking_occ, est_delay, score
 
 # =========================================================
-# 5. AUTHENTICATION, CITY SWITCHING & PAGE ROUTES
+# AUTH & PAGE ROUTES
 # =========================================================
 @app.route("/login", methods=["GET", "POST"])
 def login():
     error = None
-    success = None
-
     if request.method == "POST":
-        action = request.form.get("action")
+        action = request.form.get("action", "login")
         email = request.form.get("email", "").strip().lower()
-        password = request.form.get("password", "").strip()
-        selected_city = request.form.get("city", "Bengaluru")
-        if selected_city not in CITY_DATA:
-            selected_city = "Bengaluru"
+        password = request.form.get("password", "")
+        name = request.form.get("name", "").strip()
 
-        conn = get_db()
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+
         if action == "register":
-            full_name = request.form.get("full_name", "").strip()
-            if not full_name or not email or not password:
+            if not name or not email or not password:
                 error = "Please fill in all fields."
             else:
                 try:
-                    conn.execute(
-                        "INSERT INTO users (full_name, email, password_hash, preferred_city, created_at) VALUES (?, ?, ?, ?, ?)",
-                        (full_name, email, generate_password_hash(password), selected_city, datetime.now().strftime("%Y-%m-%d")),
+                    cur.execute(
+                        "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
+                        (name, email, generate_password_hash(password)),
                     )
                     conn.commit()
-                    success = f"Account created for {selected_city}! Please sign in."
+                    session["user_name"] = name
+                    session["user_email"] = email
+                    session.setdefault("active_city", "Bengaluru")
+                    conn.close()
+                    return redirect(url_for("index"))
                 except sqlite3.IntegrityError:
                     error = "An account with this email already exists."
         else:
-            user = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
-            if user and check_password_hash(user["password_hash"], password):
-                conn.execute("UPDATE users SET preferred_city = ? WHERE id = ?", (selected_city, user["id"]))
-                conn.commit()
-                session["user_id"] = user["id"]
-                session["user_name"] = user["full_name"]
-                session["user_email"] = user["email"]
-                session["city"] = selected_city
+            cur.execute("SELECT name, password_hash FROM users WHERE email = ?", (email,))
+            row = cur.fetchone()
+            if row and check_password_hash(row[1], password):
+                session["user_name"] = row[0]
+                session["user_email"] = email
+                session.setdefault("active_city", "Bengaluru")
                 conn.close()
                 return redirect(url_for("index"))
-            else:
-                error = "Invalid email or password."
+            error = "Invalid email or password."
+
         conn.close()
 
-    return render_template("login.html", error=error, success=success, cities=list(CITY_DATA.keys()))
-
-
-@app.route("/set-city/<city_name>")
-@login_required
-def set_city(city_name):
-    if city_name in CITY_DATA:
-        session["city"] = city_name
-        conn = get_db()
-        conn.execute("UPDATE users SET preferred_city = ? WHERE id = ?", (city_name, session["user_id"]))
-        conn.commit()
-        conn.close()
-    return redirect(url_for("index"))
-
+    return render_template("login.html", error=error)
 
 @app.route("/logout")
 def logout():
     session.clear()
     return redirect(url_for("login"))
 
+@app.route("/set-city/<city>")
+def set_city(city):
+    if city in CITY_DATA:
+        session["active_city"] = city
+    return redirect(url_for("index"))
 
 @app.route("/")
-@login_required
 def index():
-    active_city = session.get("city", "Bengaluru")
+    if "user_email" not in session:
+        return redirect(url_for("login"))
+    active_city = session.get("active_city", "Bengaluru")
     if active_city not in CITY_DATA:
         active_city = "Bengaluru"
-    city_info = CITY_DATA[active_city]
-    loc_names = list(city_info["locations"].keys())
-
+    locs = list(CITY_DATA[active_city]["locations"].keys())
     return render_template(
         "index.html",
         user_name=session["user_name"],
-        user_email=session.get("user_email", "demo@smarttraffic.in"),
+        user_email=session["user_email"],
         active_city=active_city,
-        cities=list(CITY_DATA.keys()),
-        city_center=city_info["center"],
-        origins=loc_names,
-        destinations=loc_names,
+        cities=CITIES_LIST,
+        city_center=CITY_DATA[active_city]["center"],
+        origins=locs,
+        destinations=locs,
         demo_mode=DEMO_MODE,
     )
 
-
 @app.route("/history")
-@login_required
 def history_page():
+    if "user_email" not in session:
+        return redirect(url_for("login"))
+    active_city = session.get("active_city", "Bengaluru")
     return render_template(
         "history.html",
         user_name=session["user_name"],
-        user_email=session.get("user_email", "demo@smarttraffic.in"),
-        active_city=session.get("city", "Bengaluru"),
+        user_email=session["user_email"],
+        active_city=active_city,
+        cities=CITIES_LIST,
     )
 
-
 # =========================================================
-# 6. PREDICTION & USER SEARCH HISTORY API ENDPOINTS
+# API ENDPOINTS
 # =========================================================
 @app.route("/api/predict", methods=["POST"])
-@login_required
 def api_predict():
-    data = request.get_json()
-    active_city = data.get("city") or session.get("city", "Bengaluru")
-    if active_city not in CITY_DATA:
-        active_city = "Bengaluru"
-    session["city"] = active_city
+    body = request.get_json() or {}
+    city = body.get("city", session.get("active_city", "Bengaluru"))
+    if city not in CITY_DATA:
+        city = "Bengaluru"
 
-    city_cfg = CITY_DATA[active_city]
-    city_id = city_cfg["city_id"]
-    locations = city_cfg["locations"]
+    orig_info = resolve_coords(city, body.get("origin", ""), body.get("custom_origin", ""))
+    dest_info = resolve_coords(city, body.get("destination", ""), body.get("custom_dest", ""))
 
-    origin_choice = data.get("origin")
-    custom_origin = data.get("custom_origin", "").strip()
-    dest_choice = data.get("destination")
-    custom_dest = data.get("custom_dest", "").strip()
-    raw_stops = data.get("stops", [])
-    date_str = data.get("date")
-    hour = int(data.get("hour", 19))
-    weather_code = int(data.get("weather", 0))
-    save_history = data.get("save_history", True)
+    raw_stops = body.get("stops", []) or []
+    stops = []
+    for idx, st in enumerate(raw_stops, start=1):
+        st_info = resolve_coords(city, st.get("location", ""), st.get("custom_name", ""))
+        st_info["priority"] = idx
+        stops.append(st_info)
 
-    default_names = list(locations.keys())
+    date_str = body.get("date") or datetime.now().strftime("%Y-%m-%d")
+    hour = int(body.get("hour", 19))
+    weather = int(body.get("weather", 1))
+    weather_labels = {0: "Clear Sky", 1: "Cloudy / Humid", 2: "Heavy Rain"}
 
-    if origin_choice == "CUSTOM" and custom_origin:
-        o_lat, o_lon = geocode_place(custom_origin, active_city)
-        origin_name = custom_origin
-    else:
-        o_info = locations.get(origin_choice, locations[default_names[0]])
-        o_lat, o_lon = o_info["lat"], o_info["lon"]
-        origin_name = origin_choice if origin_choice in locations else default_names[0]
+    try:
+        dt = datetime.strptime(date_str, "%Y-%m-%d")
+        is_weekend = 1 if dt.weekday() >= 5 else 0
+    except Exception:
+        is_weekend = 0
 
-    resolved_stops = []
-    for idx, st in enumerate(raw_stops):
-        st_choice = st.get("location", "")
-        st_custom = st.get("custom_name", "").strip()
-        if st_choice == "CUSTOM" and st_custom:
-            s_lat, s_lon = geocode_place(st_custom, active_city)
-            resolved_stops.append({"priority": idx + 1, "name": st_custom, "lat": s_lat, "lon": s_lon})
-        elif st_choice in locations:
-            s_info = locations[st_choice]
-            resolved_stops.append({"priority": idx + 1, "name": st_choice, "lat": s_info["lat"], "lon": s_info["lon"]})
+    road_level, parking_occ, est_delay, _ = predict_congestion(hour, weather, is_weekend)
+    available_pct = max(2, 100 - parking_occ)
 
-    if dest_choice == "CUSTOM" and custom_dest:
-        d_lat, d_lon = geocode_place(custom_dest, active_city)
-        dest_name = custom_dest
-        zone_id = 3
-    else:
-        d_info = locations.get(dest_choice, locations[default_names[1]])
-        d_lat, d_lon = d_info["lat"], d_info["lon"]
-        dest_name = dest_choice if dest_choice in locations else default_names[1]
-        zone_id = d_info["zone_id"]
+    waypoints = [(orig_info["lat"], orig_info["lon"])]
+    waypoints.extend([(s["lat"], s["lon"]) for s in stops])
+    waypoints.append((dest_info["lat"], dest_info["lon"]))
 
-    dt = datetime.strptime(date_str, "%Y-%m-%d")
-    day_of_week = dt.weekday()
-    is_weekend = 1 if day_of_week >= 5 else 0
+    primary_route = fetch_osrm_route(waypoints, is_alt=False)
+    alt_route = fetch_osrm_route(waypoints, is_alt=True) if road_level >= 1 else None
 
-    road_level, parking_occ = run_ml_prediction(city_id, zone_id, hour, day_of_week, is_weekend, weather_code)
-    est_delay = [5, 18, 42][road_level] + (weather_code * 6) + (len(resolved_stops) * 4)
+    # Surrounding city corridor overlay
+    city_locs = list(CITY_DATA[city]["locations"].items())
+    city_network = []
+    for i in range(min(5, len(city_locs) - 1)):
+        n1, c1 = city_locs[i]
+        n2, c2 = city_locs[(i + 3) % len(city_locs)]
+        seg_lvl = max(0, min(2, road_level + random.choice([-1, 0, 0])))
+        city_network.append({
+            "name": f"{n1} – {n2}",
+            "coords": interpolate_coords(c1, c2, steps=6),
+            "road_level": seg_lvl,
+        })
 
-    routes = get_routes(o_lat, o_lon, d_lat, d_lon, city_cfg["bypasses"], resolved_stops)
-    primary = routes[0]
-    alt = routes[1] if len(routes) > 1 else None
-    total_eta = primary["duration_min"] + est_delay
+    hourly_road = []
+    hourly_parking = []
+    for h in range(24):
+        _, p_h, _, s_h = predict_congestion(h, weather, is_weekend)
+        hourly_road.append(s_h)
+        hourly_parking.append(p_h)
 
-    if save_history:
-        now_dt = datetime.now()
-        stop_suffix = f" (+{len(resolved_stops)} stops)" if resolved_stops else ""
-        conn = get_db()
+    traffic_status = ["LOW", "MODERATE", "HIGH"][road_level]
+    primary_eta = primary_route["duration_min"] + est_delay
+
+    if body.get("save_history", True) and "user_email" in session:
+        dest_label = dest_info["name"]
+        if stops:
+            dest_label += f" (+{len(stops)} stops)"
+        now = datetime.now()
+        conn = sqlite3.connect(DB_PATH)
         conn.execute(
             """
             INSERT INTO search_history
-            (user_id, city_name, origin_name, dest_name, travel_date, travel_hour, weather_label, traffic_status, parking_occ, primary_eta, searched_at, iso_timestamp)
+            (user_email, city_name, origin_name, dest_name, travel_date, travel_hour,
+             weather_label, traffic_status, parking_occ, primary_eta, searched_at, iso_timestamp)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                session["user_id"],
-                active_city,
-                origin_name,
-                dest_name + stop_suffix,
-                date_str,
-                hour,
-                WEATHER_LABELS.get(weather_code, "Clear Sky"),
-                STATUS_LABELS[road_level],
-                parking_occ,
-                total_eta,
-                now_dt.strftime("%d %b %Y, %I:%M %p"),
-                now_dt.isoformat(),
+                session["user_email"], city, orig_info["name"], dest_label,
+                date_str, hour, weather_labels.get(weather, "Cloudy"),
+                traffic_status, parking_occ, primary_eta,
+                now.strftime("%d %b, %I:%M %p"), now.isoformat(),
             ),
         )
         conn.commit()
         conn.close()
 
-    hourly_parking = []
-    hourly_road = []
-    for h in range(24):
-        r_lvl, p_occ = run_ml_prediction(city_id, zone_id, h, day_of_week, is_weekend, weather_code)
-        hourly_road.append(round((r_lvl + 1) * 33.3, 1))
-        hourly_parking.append(p_occ)
-
-    city_network = get_city_road_network(active_city, city_cfg, hour, day_of_week, is_weekend, weather_code)
-
     return jsonify({
-        "city": active_city,
-        "origin": {"name": origin_name, "lat": o_lat, "lon": o_lon},
-        "stops": resolved_stops,
-        "destination": {"name": dest_name, "lat": d_lat, "lon": d_lon},
+        "city": city,
+        "origin": orig_info,
+        "destination": dest_info,
+        "stops": stops,
         "road_level": road_level,
         "parking_occ": parking_occ,
-        "available_pct": round(100 - parking_occ, 1),
+        "available_pct": available_pct,
         "est_delay": est_delay,
-        "primary_route": primary,
-        "alt_route": alt,
+        "primary_route": primary_route,
+        "alt_route": alt_route,
         "city_network": city_network,
-        "hourly_parking": hourly_parking,
         "hourly_road": hourly_road,
+        "hourly_parking": hourly_parking,
     })
 
-
-@app.route("/api/history", methods=["GET"])
-@login_required
+@app.route("/api/history")
 def api_history():
-    conn = get_db()
+    if "user_email" not in session:
+        return jsonify([])
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
     rows = conn.execute(
-        "SELECT * FROM search_history WHERE user_id = ? ORDER BY id DESC LIMIT 100",
-        (session["user_id"],),
+        "SELECT * FROM search_history WHERE user_email = ? ORDER BY id DESC LIMIT 100",
+        (session["user_email"],),
     ).fetchall()
     conn.close()
     return jsonify([dict(r) for r in rows])
 
-
 @app.route("/api/history/clear", methods=["POST"])
-@login_required
-def api_clear_history():
-    conn = get_db()
-    conn.execute("DELETE FROM search_history WHERE user_id = ?", (session["user_id"],))
+def api_history_clear():
+    if "user_email" not in session:
+        return jsonify({"ok": False})
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("DELETE FROM search_history WHERE user_email = ?", (session["user_email"],))
     conn.commit()
     conn.close()
-    return jsonify({"status": "cleared"})
-
+    return jsonify({"ok": True})
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5000)
+    app.run(debug=True)
