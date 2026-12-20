@@ -317,10 +317,18 @@ def init_db():
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
 
+    # Auto-fix old users table
     cur.execute("PRAGMA table_info(users)")
-    cols = [row[1] for row in cur.fetchall()]
-    if cols and ("name" not in cols or "password_hash" not in cols):
+    u_cols = [row[1] for row in cur.fetchall()]
+    if u_cols and ("name" not in u_cols or "password_hash" not in u_cols):
         cur.execute("DROP TABLE users")
+
+    # Auto-fix old search_history table
+    cur.execute("PRAGMA table_info(search_history)")
+    h_cols = [row[1] for row in cur.fetchall()]
+    required_h = {"user_email", "city_name", "iso_timestamp", "searched_at"}
+    if h_cols and not required_h.issubset(set(h_cols)):
+        cur.execute("DROP TABLE search_history")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS users (
