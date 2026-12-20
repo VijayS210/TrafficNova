@@ -5,8 +5,7 @@ import random
 from datetime import datetime
 import requests
 import joblib
-import numpy as np
-import pandas as pd
+import holidays
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -16,11 +15,12 @@ app.secret_key = os.environ.get("SECRET_KEY", "trafficnova-secret-key-2026")
 DB_PATH = "traffic_app.db"
 
 # =========================================================
-# 12 INDIAN METROPOLITAN CITIES & COORDINATES
+# 12 INDIAN METROPOLITAN CITIES, STATE CODES & COORDINATES
 # =========================================================
 CITY_DATA = {
     "Bengaluru": {
         "center": [12.9716, 77.5946],
+        "state": "KA",
         "locations": {
             "Silk Board Junction": (12.9177, 77.6238),
             "Marathahalli": (12.9591, 77.6974),
@@ -41,6 +41,7 @@ CITY_DATA = {
     },
     "Hyderabad": {
         "center": [17.3850, 78.4867],
+        "state": "TG",
         "locations": {
             "HITEC City": (17.4435, 78.3772),
             "Gachibowli": (17.4401, 78.3489),
@@ -61,6 +62,7 @@ CITY_DATA = {
     },
     "Mumbai": {
         "center": [19.0760, 72.8777],
+        "state": "MH",
         "locations": {
             "Andheri": (19.1136, 72.8697),
             "Bandra Kurla Complex": (19.0653, 72.8687),
@@ -81,6 +83,7 @@ CITY_DATA = {
     },
     "Chennai": {
         "center": [13.0827, 80.2707],
+        "state": "TN",
         "locations": {
             "T. Nagar": (13.0418, 80.2341),
             "Guindy": (13.0067, 80.2206),
@@ -101,6 +104,7 @@ CITY_DATA = {
     },
     "Delhi": {
         "center": [28.6139, 77.2090],
+        "state": "DL",
         "locations": {
             "Connaught Place": (28.6315, 77.2167),
             "Saket": (28.5245, 77.2066),
@@ -121,6 +125,7 @@ CITY_DATA = {
     },
     "Kolkata": {
         "center": [22.5726, 88.3639],
+        "state": "WB",
         "locations": {
             "Park Street": (22.5513, 88.3532),
             "Salt Lake Sector V": (22.5735, 88.4331),
@@ -141,6 +146,7 @@ CITY_DATA = {
     },
     "Pune": {
         "center": [18.5204, 73.8567],
+        "state": "MH",
         "locations": {
             "Hinjewadi IT Park": (18.5913, 73.7389),
             "Shivajinagar": (18.5308, 73.8475),
@@ -161,6 +167,7 @@ CITY_DATA = {
     },
     "Ahmedabad": {
         "center": [23.0225, 72.5714],
+        "state": "GJ",
         "locations": {
             "SG Highway": (23.0300, 72.5078),
             "Prahlad Nagar": (23.0121, 72.5076),
@@ -181,6 +188,7 @@ CITY_DATA = {
     },
     "Surat": {
         "center": [21.1702, 72.8311],
+        "state": "GJ",
         "locations": {
             "Adajan": (21.1959, 72.7933),
             "Vesu": (21.1418, 72.7709),
@@ -201,6 +209,7 @@ CITY_DATA = {
     },
     "Jaipur": {
         "center": [26.9124, 75.7873],
+        "state": "RJ",
         "locations": {
             "Malviya Nagar": (26.8549, 75.8243),
             "Vaishali Nagar": (26.9116, 75.7438),
@@ -221,6 +230,7 @@ CITY_DATA = {
     },
     "Lucknow": {
         "center": [26.8467, 80.9462],
+        "state": "UP",
         "locations": {
             "Gomti Nagar": (26.8496, 81.0072),
             "Hazratganj": (26.8489, 80.9462),
@@ -241,6 +251,7 @@ CITY_DATA = {
     },
     "Kochi": {
         "center": [9.9312, 76.2673],
+        "state": "KL",
         "locations": {
             "Infopark Kakkanad": (10.0104, 76.3614),
             "Edappally": (10.0261, 76.3125),
@@ -262,6 +273,21 @@ CITY_DATA = {
 }
 
 CITIES_LIST = list(CITY_DATA.keys())
+
+# =========================================================
+# HOLIDAY DETECTION USING PYTHON `holidays` LIBRARY
+# =========================================================
+def check_indian_holiday(dt, city):
+    state_code = CITY_DATA.get(city, {}).get("state", "KA")
+    try:
+        in_holidays = holidays.India(subdiv=state_code, years=dt.year)
+    except Exception:
+        in_holidays = holidays.India(years=dt.year)
+
+    target_date = dt.date()
+    if target_date in in_holidays:
+        return True, str(in_holidays.get(target_date))
+    return False, ""
 
 # =========================================================
 # OPTIONAL MODEL LOADING (Falls back to smart simulation)
@@ -383,7 +409,6 @@ def fetch_osrm_route(points, is_alt=False):
     except Exception:
         pass
 
-    # Fallback straight interpolated route
     coords = []
     total_dist = 0.0
     for i in range(len(points) - 1):
@@ -396,15 +421,15 @@ def fetch_osrm_route(points, is_alt=False):
     dur_min = max(6, round(total_dist * 3.1))
     return {"coords": coords, "distance_km": total_dist, "duration_min": dur_min}
 
-def predict_congestion(hour, weather, is_weekend):
-    if not is_weekend and (8 <= hour <= 11 or 17 <= hour <= 21):
+def predict_congestion(hour, weather, is_non_working_day):
+    if not is_non_working_day and (8 <= hour <= 11 or 17 <= hour <= 21):
         base = 76
-    elif is_weekend and (12 <= hour <= 21):
-        base = 62
+    elif is_non_working_day and (12 <= hour <= 21):
+        base = 52  # Lighter holiday/weekend flow compared to weekday office rush
     elif 0 <= hour <= 5:
         base = 20
     else:
-        base = 46
+        base = 44
 
     score = min(98, max(10, base + weather * 9 + random.randint(-5, 6)))
     if score >= 68:
@@ -536,13 +561,16 @@ def api_predict():
     weather = int(body.get("weather", 1))
     weather_labels = {0: "Clear Sky", 1: "Cloudy / Humid", 2: "Heavy Rain"}
 
+    is_holiday = False
+    holiday_name = ""
     try:
         dt = datetime.strptime(date_str, "%Y-%m-%d")
-        is_weekend = 1 if dt.weekday() >= 5 else 0
+        is_holiday, holiday_name = check_indian_holiday(dt, city)
+        is_non_working_day = 1 if (dt.weekday() >= 5 or is_holiday) else 0
     except Exception:
-        is_weekend = 0
+        is_non_working_day = 0
 
-    road_level, parking_occ, est_delay, _ = predict_congestion(hour, weather, is_weekend)
+    road_level, parking_occ, est_delay, _ = predict_congestion(hour, weather, is_non_working_day)
     available_pct = max(2, 100 - parking_occ)
 
     waypoints = [(orig_info["lat"], orig_info["lon"])]
@@ -552,7 +580,6 @@ def api_predict():
     primary_route = fetch_osrm_route(waypoints, is_alt=False)
     alt_route = fetch_osrm_route(waypoints, is_alt=True) if road_level >= 1 else None
 
-    # Surrounding city corridor overlay
     city_locs = list(CITY_DATA[city]["locations"].items())
     city_network = []
     for i in range(min(5, len(city_locs) - 1)):
@@ -568,7 +595,7 @@ def api_predict():
     hourly_road = []
     hourly_parking = []
     for h in range(24):
-        _, p_h, _, s_h = predict_congestion(h, weather, is_weekend)
+        _, p_h, _, s_h = predict_congestion(h, weather, is_non_working_day)
         hourly_road.append(s_h)
         hourly_parking.append(p_h)
 
@@ -607,6 +634,8 @@ def api_predict():
         "parking_occ": parking_occ,
         "available_pct": available_pct,
         "est_delay": est_delay,
+        "is_holiday": is_holiday,
+        "holiday_name": holiday_name,
         "primary_route": primary_route,
         "alt_route": alt_route,
         "city_network": city_network,
