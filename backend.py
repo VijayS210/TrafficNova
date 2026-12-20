@@ -307,11 +307,18 @@ except Exception:
     DEMO_MODE = True
 
 # =========================================================
-# DATABASE SETUP
+# DATABASE SETUP (with auto-fix for old users table)
 # =========================================================
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
+
+    # Auto-fix old users table missing 'name' or 'password_hash'
+    cur.execute("PRAGMA table_info(users)")
+    cols = [row[1] for row in cur.fetchall()]
+    if cols and ("name" not in cols or "password_hash" not in cols):
+        cur.execute("DROP TABLE users")
+
     cur.execute("""
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -425,7 +432,7 @@ def predict_congestion(hour, weather, is_non_working_day):
     if not is_non_working_day and (8 <= hour <= 11 or 17 <= hour <= 21):
         base = 76
     elif is_non_working_day and (12 <= hour <= 21):
-        base = 52  # Lighter holiday/weekend flow compared to weekday office rush
+        base = 52
     elif 0 <= hour <= 5:
         base = 20
     else:
